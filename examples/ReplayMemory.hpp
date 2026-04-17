@@ -18,7 +18,7 @@
 #include <Arduino.h>
 #endif
 
-static inline uint32_t nisps_seed_source() noexcept {
+static inline uint32_t replay_mem_seed_source() noexcept {
 #if defined(ARDUINO) && !defined(NISPS_HOST_BUILD)
     // On RP2350/newlib std::random_device depends on _getentropy which isn't
     // implemented. Use a cheap, decent-enough seed from runtime timing +
@@ -67,7 +67,7 @@ public:
     /**
      * @brief Constructs a ReplayMemory object with a default memory limit of 64 items.
      */
-    ReplayMemory() : g(nisps_seed_source()) {
+    ReplayMemory() : g(replay_mem_seed_source()) {
         setMemoryLimit(64);
     }
 

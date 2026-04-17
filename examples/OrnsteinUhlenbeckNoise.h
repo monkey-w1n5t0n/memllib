@@ -3,7 +3,7 @@
 #include <Arduino.h>
 #endif
 
-static inline uint32_t nisps_seed_source() noexcept {
+static inline uint32_t ou_noise_seed_source() noexcept {
 #if defined(ARDUINO) && !defined(NISPS_HOST_BUILD)
     // On RP2350/newlib std::random_device depends on _getentropy which isn't
     // implemented. Use a cheap, decent-enough seed from runtime timing +
@@ -21,7 +21,7 @@ class OrnsteinUhlenbeckNoise {
 public:
     OrnsteinUhlenbeckNoise(float theta, float mu, float sigma, float dt, float initial = 0.0)
         : theta(theta), mu(mu), sigma(sigma), dt(dt), x(initial),
-          generator(nisps_seed_source()), distribution(0.0, 1.0) {}
+          generator(ou_noise_seed_source()), distribution(0.0, 1.0) {}
 
     float sample() {
         float dW = distribution(generator) * std::sqrt(dt); // Wiener process increment

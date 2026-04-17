@@ -14,6 +14,23 @@
 #include <vector>
 #include <deque>
 #include <random>
+#if defined(ARDUINO) && !defined(NISPS_HOST_BUILD)
+#include <Arduino.h>
+#endif
+
+static inline uint32_t nisps_seed_source() noexcept {
+#if defined(ARDUINO) && !defined(NISPS_HOST_BUILD)
+    // On RP2350/newlib std::random_device depends on _getentropy which isn't
+    // implemented. Use a cheap, decent-enough seed from runtime timing +
+    // analog noise.
+    uint32_t s = (uint32_t)micros();
+    s ^= (uint32_t)analogRead(A0) << 16;
+    s ^= (uint32_t)analogRead(A1);
+    return s;
+#else
+    return std::random_device{}();
+#endif
+}
 
 /**
  * @brief Represents a training sample consisting of input (X) and output (Y) vectors.
@@ -50,7 +67,7 @@ public:
     /**
      * @brief Constructs a ReplayMemory object with a default memory limit of 64 items.
      */
-    ReplayMemory() : g(rd()) {
+    ReplayMemory() : g(nisps_seed_source()) {
         setMemoryLimit(64);
     }
 
@@ -216,7 +233,6 @@ private:
     std::deque<memory> mem; /**< The deque storing memory entries. */
     size_t memlimit = 64; /**< The maximum number of items in the replay memory. */
     std::vector<size_t> indexList; /**< List of indices for sampling. */
-    std::random_device rd; /**< Random device for generating random numbers. */
     std::mt19937 g; /**< Mersenne Twister random number generator. */
     FORGETMODES forgettingMode = FORGETMODES::FIFO; /**< The current forgetting mode. */
 };

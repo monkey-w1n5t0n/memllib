@@ -295,11 +295,11 @@ void InterfaceRL::setup(size_t n_inputs, size_t n_outputs)
 
     mlpActive = spin_lock_init(spin_lock_claim_unused(true));
 
-    const std::vector<ACTIVATION_FUNCTIONS> activfuncs = {
+    const ActivationFn activfuncs[] = {
         RELU, RELU, HARDSIGMOID
     };
 
-    std::vector<size_t> layers_nodes = {
+    layers_nodes = {
         n_inputs,
         16, 16,
         n_outputs
@@ -310,12 +310,12 @@ void InterfaceRL::setup(size_t n_inputs, size_t n_outputs)
     mappingOutput.resize(n_outputs);
 
     //init networks
-    synthMapping = std::make_shared<MLP<float> > (
-        layers_nodes,
-        activfuncs,
+    synthMapping = std::make_shared<nisps::core::MLP>(
+        std::span<const size_t>{ layers_nodes.data(), layers_nodes.size() },
+        std::span<const ActivationFn>{ activfuncs, 3 },
         loss::LOSS_MSE,
-        0,
-        0
+        false,
+        0.f
     );
 
     // synthMapping->InitXavier();
@@ -440,9 +440,13 @@ bool InterfaceRL::_save_RL_to_SD(String id) {
         }
     }
 
-    bool success = synthMapping->SaveMLPNetworkToFile(file);
+    // SaveMLPNetworkToFile deferred to P3 (NISPS_HAS_FILESYSTEM / SD seam).
+    // Stubs return false so the UI shows "Failed" without crashing.
+    (void)file;
     file.close();
-    return success;
+    nisps::core::platform::log(
+        "InterfaceRL: SaveMLPNetworkToFile not available (P2 deferred).");
+    return false;
 }
 
 bool InterfaceRL::_load_RL_from_SD(String id) {
@@ -491,9 +495,12 @@ bool InterfaceRL::_load_RL_from_SD(String id) {
         }
     }
 
-    bool success = synthMapping->LoadMLPNetworkFromFile(file);
+    // LoadMLPNetworkFromFile deferred to P3 (NISPS_HAS_FILESYSTEM / SD seam).
+    (void)file;
     file.close();
-    return success;
+    nisps::core::platform::log(
+        "InterfaceRL: LoadMLPNetworkFromFile not available (P2 deferred).");
+    return false;
 }
 
 
@@ -507,107 +514,73 @@ void InterfaceRL::optimise() {
         size_t batchSizeNeg=0;
         float avgRewardPos=0.f;
         float avgRewardNeg=0.f;
-        MLP<float>::training_pair_t tsPositive, tsNegative;
-
-        // Pre-allocate to avoid repeated allocations
-        tsPositive.first.reserve(sample.size());
-        tsPositive.second.reserve(sample.size());
-        tsNegative.first.reserve(sample.size());
-        tsNegative.second.reserve(sample.size());
-
+        // Accumulate positive/negative experience rows (keep as vectors for lifetime).
+        std::vector<std::vector<float>> posInputs, posActions;
+        std::vector<std::vector<float>> negInputs, negActions;
+        posInputs.reserve(sample.size()); posActions.reserve(sample.size());
+        negInputs.reserve(sample.size()); negActions.reserve(sample.size());
 
         for(auto &i: sample) {
-		//for(size_t i = 0; i < sample.size(); i++) {
-
-            // Validate input and action sizes
-            // if (sample[i].input.size() != n_inputs_ || sample[i].action.size() != n_outputs_) {
-            //     Serial.printf("ERROR: Invalid sample %d - input_size=%d (expected %d), action_size=%d (expected %d)\n",
-            //         i, sample[i].input.size(), n_inputs_, sample[i].action.size(), n_outputs_);
-            //     continue;
-            // }
-
             if (replayMem.getItem(i).reward > 0) {
-                auto input = replayMem.getItem(i).input;
-                auto action = replayMem.getItem(i).action;
-                // Serial.printf("[DEBUG] Adding pos exp %d: reward=%f, input_size=%d, action_size=%d\n",
-                //              i, replayMem.getItem(i).reward, input.size(), action.size());
-
-                // Validate data before adding
-                // if (input.empty() || action.empty()) {
-                //     Serial.printf("[DEBUG] *** SKIPPING exp %d: empty input or action! ***\n", i);
-                //     continue;
-                // }
-
-                tsPositive.first.push_back(input);
-                tsPositive.second.push_back(action);
+                posInputs.push_back(replayMem.getItem(i).input);
+                posActions.push_back(replayMem.getItem(i).action);
                 batchSizePos++;
                 avgRewardPos+=replayMem.getItem(i).reward;
             }else{
-                auto input = replayMem.getItem(i).input;
-                auto action = replayMem.getItem(i).action;
-
-                // Validate data before adding
-                // if (input.empty() || action.empty()) {
-                //     Serial.printf("[DEBUG] *** SKIPPING neg exp %d: empty input or action! ***\n", i);
-                //     continue;
-                // }
-
-                tsNegative.first.push_back(input);
-                tsNegative.second.push_back(action);
+                negInputs.push_back(replayMem.getItem(i).input);
+                negActions.push_back(replayMem.getItem(i).action);
                 batchSizeNeg++;
                 float reward = replayMem.getItem(i).reward;
                 avgRewardNeg+=reward;
                 //decay towards 0
                 const float rewardCom = 1.f+ reward;
-                reward = reward + (0.005 * rewardCom);
-				replayMem.getItem(i).reward = reward; 
-                if (reward > -0.01) {
+                reward = reward + (0.005f * rewardCom);
+                replayMem.getItem(i).reward = reward;
+                if (reward > -0.01f) {
                     itemsToRemove.push_back(i);
                 }
             }
-
         }
+
+        // Helper: build TrainingPair pointer arrays from row vectors.
+        // Pointer arrays live on the stack and are valid for the duration of TrainBatch.
+        auto make_training_pair = [](
+            const std::vector<std::vector<float>>& inputs,
+            const std::vector<std::vector<float>>& labels,
+            std::vector<const float*>& feat_ptrs,
+            std::vector<const float*>& label_ptrs,
+            nisps::core::TrainingPair& pair)
+        {
+            feat_ptrs.clear();  feat_ptrs.reserve(inputs.size());
+            label_ptrs.clear(); label_ptrs.reserve(labels.size());
+            for (const auto& row : inputs) feat_ptrs.push_back(row.data());
+            for (const auto& row : labels) label_ptrs.push_back(row.data());
+            pair.features = std::span<const float* const>{ feat_ptrs.data(), feat_ptrs.size() };
+            pair.labels   = std::span<const float* const>{ label_ptrs.data(), label_ptrs.size() };
+            pair.weights  = {};
+        };
+
         float lossPositive{0.f};
         float lossNegative{0.f};
         if (batchSizePos > 0){
             avgRewardPos /= static_cast<float>(batchSizePos);
-            float effectiveLR_pos = learningRateScaled * avgRewardPos;
-            // Serial.printf("[DEBUG] Pos batch: counter=%d, actual_data_size=%d (inputs), %d (outputs), avgReward=%f, LR=%f, effectiveLR=%f\n",
-                        //  batchSizePos, tsPositive.first.size(), tsPositive.second.size(),
-                        //  avgRewardPos, learningRateScaled, effectiveLR_pos);
-
-            // Check first sample for inf/nan
-            // if (!tsPositive.first.empty() && !tsPositive.first[0].empty()) {
-            //     bool hasInf = false;
-            //     for (const auto& val : tsPositive.first[0]) {
-            //         if (std::isinf(val) || std::isnan(val)) {
-            //             Serial.printf("[DEBUG] *** TRAINING DATA HAS INF/NAN in input! ***\n");
-            //             hasInf = true;
-            //             break;
-            //         }
-            //     }
-            //     if (!hasInf && !tsPositive.second.empty() && !tsPositive.second[0].empty()) {
-            //         for (const auto& val : tsPositive.second[0]) {
-            //             if (std::isinf(val) || std::isnan(val)) {
-            //                 Serial.printf("[DEBUG] *** TRAINING DATA HAS INF/NAN in target! ***\n");
-            //                 break;
-            //             }
-            //         }
-            //     }
-            // }
-
-            lossPositive = synthMapping->TrainBatch(tsPositive, learningRateScaled * avgRewardPos, 1, batchSize, 0.f, false);
-            // Serial.printf("[DEBUG] Loss after positive TrainBatch: %f (inf=%d, nan=%d)\n",
-            //              lossPositive, std::isinf(lossPositive), std::isnan(lossPositive));
+            nisps::core::TrainingPair pairPos;
+            std::vector<const float*> fpPos, lpPos;
+            make_training_pair(posInputs, posActions, fpPos, lpPos, pairPos);
+            // New TrainBatch signature: (data, lr, batch_size, max_iters, min_err)
+            // Old was: (pair, lr, max_iters=1, batch_size=batchSize, min_err=0.f, log=false)
+            lossPositive = static_cast<float>(
+                synthMapping->TrainBatch(pairPos, learningRateScaled * avgRewardPos,
+                                        batchSize, 1, 0.f));
         }
         if (batchSizeNeg > 0){
             avgRewardNeg /= static_cast<float>(batchSizeNeg);
-            float effectiveLR_neg = learningRateScaled * 0.1f * avgRewardNeg;
-            // Serial.printf("[DEBUG] Neg batch: size=%d, avgReward=%f, LR=%f, effectiveLR=%f\n",
-            //              batchSizeNeg, avgRewardNeg, learningRateScaled, effectiveLR_neg);
-            lossNegative = synthMapping->TrainBatch(tsNegative, learningRateScaled * 0.3 * avgRewardNeg, 1, batchSize, 0.f, false);
-            // Serial.printf("[DEBUG] Loss after negative TrainBatch: %f (inf=%d, nan=%d)\n",
-            //              lossNegative, std::isinf(lossNegative), std::isnan(lossNegative));
+            nisps::core::TrainingPair pairNeg;
+            std::vector<const float*> fpNeg, lpNeg;
+            make_training_pair(negInputs, negActions, fpNeg, lpNeg, pairNeg);
+            lossNegative = static_cast<float>(
+                synthMapping->TrainBatch(pairNeg, learningRateScaled * 0.3f * avgRewardNeg,
+                                        batchSize, 1, 0.f));
         }
 
         if (replayMem.removeItems(itemsToRemove)) {
@@ -637,7 +610,8 @@ void InterfaceRL::generateAction(bool donthesitate) {
         newInput = false;
 
         if (!actionBeingDragged) {
-            synthMapping->GetOutput(controlInput, &mappingOutput); 
+            synthMapping->Infer(std::span<const float>{ controlInput },
+                               std::span<float>{ mappingOutput });
             for(size_t i=0; i < mappingOutput.size(); i++) {
                 const float noise = ou_noises[i]->sample();
                 mappingOutput[i] += noise;

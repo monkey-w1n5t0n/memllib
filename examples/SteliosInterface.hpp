@@ -4,16 +4,16 @@
 #include <Arduino.h>
 #include "../interface/InterfaceBase.hpp"
 #include <memory>
-#include "../../memlp/MLP.h"
-#include "../../memlp/Dataset.hpp"
+#include "../../../nisps/core/mlp.hpp"
+#include "../../../nisps/core/dataset.hpp"
+#include "../../../nisps/core/compat_memlp.hpp"
 #include "../interface/SerialUSBInput.hpp"
 #include "../interface/SerialUSBOutput.hpp"
 #include "../interface/SDCard.hpp"
 
 
-// Forward declarations
-class Dataset;
-template<typename T> class MLP;
+// Forward declarations (memlp Dataset/MLP replaced by nisps::core equivalents)
+// nisps::core::Dataset and nisps::core::MLP declared via the includes above.
 class UARTInput;
 class MIDIInOut;
 class display;
@@ -60,9 +60,9 @@ protected:
     std::vector<float> output_state_;
 
     // MLP core
-    std::unique_ptr<Dataset> dataset_;
-    std::unique_ptr<MLP<float>> mlp_;
-    MLP<float>::mlp_weights mlp_stored_weights_;
+    std::unique_ptr<nisps::core::Dataset> dataset_;
+    std::unique_ptr<nisps::core::MLP>     mlp_;
+    std::vector<float>                    mlp_stored_weights_; // flat; see GetWeightsFlat/SetWeightsFlat
     bool randomised_state_;
 
     // Display reference for binding methods

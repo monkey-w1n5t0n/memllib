@@ -3,9 +3,11 @@
 
 #include "../interface/InterfaceBase.hpp"
 
-#include "../../memlp/MLP.h"
-#include "../../memlp/ReplayMemory.hpp"
-#include "../../memlp/OrnsteinUhlenbeckNoise.h"
+#include "../../../nisps/core/mlp.hpp"
+#include "../../../nisps/core/compat_memlp.hpp"
+// RL utilities inlined into memllib (no longer depend on src/memlp submodule)
+#include "ReplayMemory.hpp"
+#include "OrnsteinUhlenbeckNoise.h"
 #include <memory>
 #include "../utils/sharedMem.hpp"
 
@@ -234,7 +236,7 @@ private:
     const bool use_constant_weight_init = false;
     const float constant_weight_init = 0;
 
-    std::shared_ptr<MLP<float> > synthMapping;
+    std::shared_ptr<nisps::core::MLP> synthMapping;
 
     float learningRate = 1e-3;
     float learningRateScaled = learningRate;

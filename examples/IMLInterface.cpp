@@ -1,6 +1,7 @@
 #include "IMLInterface.hpp"
-#include "../../memlp/Dataset.hpp"
-#include "../../memlp/MLP.h"
+#include "../../../nisps/core/mlp.hpp"
+#include "../../../nisps/core/dataset.hpp"
+#include "../../../nisps/core/compat_memlp.hpp"
 #include "../hardware/memlnaut/MEMLNaut.hpp"
 #include "../interface/UARTInput.hpp"
 #include "../interface/MIDIInOut.hpp"
@@ -45,7 +46,8 @@ void IMLInterface::setup(size_t n_inputs, size_t n_outputs)
     fileSaveView->SetOnSelectCallback([this,FILENAMEROOT] (size_t id) {
         fileSaveView->SetMessage("Saving model " + String(id));
         if (MEMLNaut::Instance()->startSD()) {
-            if (mlp_->SaveMLPNetworkSD((FILENAMEROOT + String(id) + String(".bin")).c_str())) {
+            // SaveMLPNetworkSD deferred to P3 (NISPS_HAS_FILESYSTEM); stub returns false.
+            if (compat_memlp::SaveMLPNetworkSD_stub((FILENAMEROOT + String(id) + String(".bin")).c_str())) {
                 fileSaveView->SetMessage("Model saved successfully to slot " + String(id));
             } else {
                 fileSaveView->SetMessage("Failed to save model");
@@ -61,7 +63,8 @@ void IMLInterface::setup(size_t n_inputs, size_t n_outputs)
     fileLoadView->SetOnSelectCallback([this,FILENAMEROOT] (size_t id) {
         fileLoadView->SetMessage("Loading model " + String(id));
         if (MEMLNaut::Instance()->startSD()) {
-            if (mlp_->LoadMLPNetworkSD((FILENAMEROOT + String(id) + String(".bin")).c_str())) {
+            // LoadMLPNetworkSD deferred to P3 (NISPS_HAS_FILESYSTEM); stub returns false.
+            if (compat_memlp::LoadMLPNetworkSD_stub((FILENAMEROOT + String(id) + String(".bin")).c_str())) {
                 fileLoadView->SetMessage("Model loaded successfully ");
             } else {
                 fileLoadView->SetMessage("Failed to load model");
@@ -203,8 +206,10 @@ bool IMLInterface::Randomise()
         return true;
     } else {
         //randomise the inference model
-        mlp_->DrawWeights(1.f * randomScale);
-        mlp_stored_weights_ = mlp_->GetWeights();
+        // DrawWeightsSpread(0.f) == uniform [-1,1] semantics (same as old DrawWeights)
+        mlp_->DrawWeightsSpread(0.f);
+        mlp_stored_weights_.resize(mlp_->weight_count());
+        mlp_->GetWeightsFlat(std::span<float>{ mlp_stored_weights_ });
         msgView->post("Randomising inference model (scale = " + String(randomScale) + ")");
         return false;
     }
@@ -234,26 +239,26 @@ void IMLInterface::SetZoomEnabled(bool enabled)
 
 void IMLInterface::MLSetup_()
 {
-    // Constants for MLP init
-    const unsigned int kBias = 1;
-    const std::vector<ACTIVATION_FUNCTIONS> layers_activfuncs = {
+    // nisps::core::MLP handles bias internally (per-layer bias vectors).
+    // The first layer size is n_inputs_ — NO explicit bias node needed.
+    const ActivationFn layers_activfuncs[] = {
         RELU, RELU, RELU, SIGMOID
     };
     const bool use_constant_weight_init = false;
     const float constant_weight_init = 0;
-    // Layer size definitions
-    const std::vector<size_t> layers_nodes = {
-        n_inputs_ + kBias,
+    // Layer size definitions — first entry is raw input count (bias is internal)
+    const size_t layers_nodes[] = {
+        n_inputs_,
         10, 10, 14,
         n_outputs_
     };
 
-    // Create dataset
-    dataset_ = std::make_unique<Dataset>();
+    // Create dataset — input dim = n_inputs_, output dim = n_outputs_
+    dataset_ = std::make_unique<nisps::core::Dataset>(n_inputs_, n_outputs_);
     // Create MLP
-    mlp_ = std::make_unique<MLP<float>>(
-        layers_nodes,
-        layers_activfuncs,
+    mlp_ = std::make_unique<nisps::core::MLP>(
+        std::span<const size_t>{ layers_nodes, 5 },
+        std::span<const ActivationFn>{ layers_activfuncs, 4 },
         loss::LOSS_MSE,
         use_constant_weight_init,
         constant_weight_init
@@ -279,10 +284,10 @@ void IMLInterface::MLInference_(std::vector<float> input)
         return;
     }
 
-    input.push_back(1.0f); // Add bias term
+    // nisps::core::MLP handles bias internally — do NOT push_back 1.0f here
     // Perform inference
     std::vector<float> output(n_outputs_);
-    mlp_->GetOutput(input, &output);
+    mlp_->Infer(std::span<const float>{ input }, std::span<float>{ output });
     // Process inferenced data
     output_state_ = output;
     SendParamsToQueue(output);
@@ -297,9 +302,11 @@ void IMLInterface::MLRandomise_()
         return;
     }
 
-    // Randomize weights
-    mlp_stored_weights_ = mlp_->GetWeights();
-    mlp_->DrawWeights(randomScale * randomScale);
+    // Randomize weights — store flat snapshot before randomising
+    mlp_stored_weights_.resize(mlp_->weight_count());
+    mlp_->GetWeightsFlat(std::span<float>{ mlp_stored_weights_ });
+    // DrawWeightsSpread(0.f) == old DrawWeights() uniform [-1,1] semantics
+    mlp_->DrawWeightsSpread(0.f);
     randomised_state_ = true;
     resetMinMaxFlag = true; // Reset min/max for bar graph
 }
@@ -313,44 +320,43 @@ bool IMLInterface::MLTraining_()
     }
     // Restore old weights
     if (randomised_state_) {
-        mlp_->SetWeights(mlp_stored_weights_);
+        mlp_->SetWeightsFlat(std::span<const float>{ mlp_stored_weights_ });
     }
     randomised_state_ = false;
     msgView->post("Preparing for training...");
 
-    // Prepare for training
-    // Extract dataset to training pair
-    MLP<float>::training_pair_t dataset(dataset_->GetFeatures(), dataset_->GetLabels());
+    // Prepare for training — build TrainingPair from dataset ring buffer
+    nisps::core::TrainingPair pair;
+    dataset_->to_training_pair(pair);
     // Check and report on dataset size
     DEBUG_PRINT("Feature size ");
-    DEBUG_PRINT(dataset.first.size());
+    DEBUG_PRINT(pair.features.size());
     DEBUG_PRINT(", label size ");
-    DEBUG_PRINTLN(dataset.second.size());
-    if (!dataset.first.size() || !dataset.second.size()) {
+    DEBUG_PRINTLN(pair.labels.size());
+    if (!pair.features.size() || !pair.labels.size()) {
         DEBUG_PRINTLN("Empty dataset!");
         msgView->post("Empty dataset!");
         return false;
     }
     DEBUG_PRINT("Feature dim ");
-    DEBUG_PRINT(dataset.first[0].size());
+    DEBUG_PRINT(n_inputs_);
     DEBUG_PRINT(", label dim ");
-    DEBUG_PRINTLN(dataset.second[0].size());
-    if (!dataset.first[0].size() || !dataset.second[0].size()) {
+    DEBUG_PRINTLN(n_outputs_);
+    if (!n_inputs_ || !n_outputs_) {
         DEBUG_PRINTLN("Empty dataset dimensions!");
         return false;
     }
-    msgView->post("Training with " + String(dataset.first.size()) + " examples");
+    msgView->post("Training with " + String(pair.features.size()) + " examples");
 
-    // // Training loop
+    // Training loop
     DEBUG_PRINT("Training for max ");
     DEBUG_PRINT(n_iterations_);
     DEBUG_PRINTLN(" iterations...");
     msgView->post("Max " + String(n_iterations_) + " iterations");
-    float loss = mlp_->Train(dataset,
-            1.,
-            n_iterations_,
-            0.00001,
-            false);
+    float loss = mlp_->Train(pair,
+            1.f,
+            static_cast<int>(n_iterations_),
+            0.00001f);
     // DEBUG_PRINT("Trained, loss = ");
     // DEBUG_PRINTLN(loss, 10);
     msgView->post("Trained, loss = " + String(loss, 10));

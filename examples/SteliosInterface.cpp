@@ -1,6 +1,7 @@
 #include "SteliosInterface.hpp"
-#include "../../memlp/Dataset.hpp"
-#include "../../memlp/MLP.h"
+#include "../../../nisps/core/mlp.hpp"
+#include "../../../nisps/core/dataset.hpp"
+#include "../../../nisps/core/compat_memlp.hpp"
 #include "../hardware/memlnaut/MEMLNaut.hpp"
 #include "../interface/UARTInput.hpp"
 #include "../interface/MIDIInOut.hpp"
@@ -188,48 +189,37 @@ void SteliosInterface::SetZoomEnabled(bool enabled)
 
 void SteliosInterface::MLSetup_()
 {
-    // Constants for MLP init
-    const unsigned int kBias = 1;
-    const std::vector<ACTIVATION_FUNCTIONS> layers_activfuncs {
+    // nisps::core::MLP handles bias internally (per-layer bias vectors).
+    // The first layer size is n_inputs_ — NO explicit bias node needed.
+    const ActivationFn layers_activfuncs[] {
         RELU, RELU, RELU, LINEAR
     };
     const bool use_constant_weight_init = false;
     const float constant_weight_init = 0;
-    // Layer size definitions
-    const std::vector<size_t> layers_nodes = {
-        n_inputs_ + kBias,
+    // Layer size definitions — first entry is raw input count (bias is internal)
+    const size_t layers_nodes[] = {
+        n_inputs_,
         20, 20, 10,
         n_outputs_
     };
 
-    // Create dataset
-    dataset_ = std::make_unique<Dataset>();
+    // Create dataset — input dim = n_inputs_, output dim = n_outputs_
+    dataset_ = std::make_unique<nisps::core::Dataset>(n_inputs_, n_outputs_);
     // Create MLP
-    mlp_ = std::make_unique<MLP<float>>(
-        layers_nodes,
-        layers_activfuncs,
+    mlp_ = std::make_unique<nisps::core::MLP>(
+        std::span<const size_t>{ layers_nodes, 5 },
+        std::span<const ActivationFn>{ layers_activfuncs, 4 },
         loss::LOSS_CATEGORICAL_CROSSENTROPY,
         use_constant_weight_init,
         constant_weight_init
     );
-    // Load weights from file if available
-    if (mlp_->LoadMLPNetwork(kFilename)) {
-        DEBUG_PRINTLN("Loaded MLP weights from file.");
-        if (disp_) {
-            disp_->post("Weights loaded from SD");
-        }
-    } else {
-        DEBUG_PRINTLN("No MLP weights file found, using default initialization.");
-        if (disp_) {
-            disp_->post("No SD - random init!");
-        }
+    // Load weights from file — deferred to P3 (NISPS_HAS_FILESYSTEM / SD seam)
+    // mlp_->LoadFromFile(kFilename) is behind #if NISPS_HAS_FILESYSTEM
+    DEBUG_PRINTLN("No SD weight load in P2 - using default initialization.");
+    if (disp_) {
+        disp_->post("No SD weight load (P2) - random init!");
     }
-    // Register logging callback
-    mlp_->SetProgressCallback([this](size_t iteration, float loss) {
-        if (disp_) {
-            disp_->post("Iter: " + String(iteration) + " Loss: " + String(loss, 5));
-        }
-    });
+    // SetProgressCallback not available in nisps::core::MLP (use TrainEx for loss curve)
 
     // State machine
     randomised_state_ = false;
@@ -251,10 +241,10 @@ void SteliosInterface::MLInference_(std::vector<float> input)
         return;
     }
 
-    input.push_back(1.0f); // Add bias term
+    // nisps::core::MLP handles bias internally — do NOT push_back 1.0f here
     // Perform inference
     std::vector<float> output(n_outputs_);
-    mlp_->GetOutput(input, &output);
+    mlp_->Infer(std::span<const float>{ input }, std::span<float>{ output });
     // Process inferenced data
     output_state_ = output;
     SendParamsToQueue(output);
@@ -287,9 +277,8 @@ void SteliosInterface::MLRandomise_()
         return;
     }
 
-    // Randomize weights
-    //mlp_stored_weights_ = mlp_->GetWeights();
-    mlp_->DrawWeights();
+    // Randomize weights — DrawWeightsSpread(0.f) == old DrawWeights() uniform [-1,1] semantics
+    mlp_->DrawWeightsSpread(0.f);
     //randomised_state_ = true;
 }
 
@@ -305,48 +294,49 @@ bool SteliosInterface::MLTraining_()
     // }
     // randomised_state_ = false;
 
-    // Prepare for training
-    // Extract dataset to training pair
-    MLP<float>::training_pair_t dataset(dataset_->GetFeatures(), dataset_->GetLabels());
+    // Prepare for training — build TrainingPair from dataset ring buffer
+    nisps::core::TrainingPair pair;
+    dataset_->to_training_pair(pair);
 
     // Check and report on dataset size
     DEBUG_PRINT("Feature size ");
-    DEBUG_PRINT(dataset.first.size());
+    DEBUG_PRINT(pair.features.size());
     DEBUG_PRINT(", label size ");
-    DEBUG_PRINTLN(dataset.second.size());
-    if (!dataset.first.size() || !dataset.second.size()) {
+    DEBUG_PRINTLN(pair.labels.size());
+    if (!pair.features.size() || !pair.labels.size()) {
         DEBUG_PRINTLN("Empty dataset!");
         return false;
     }
     DEBUG_PRINT("Feature dim ");
-    DEBUG_PRINT(dataset.first[0].size());
+    DEBUG_PRINT(n_inputs_);
     DEBUG_PRINT(", label dim ");
-    DEBUG_PRINTLN(dataset.second[0].size());
-    if (!dataset.first[0].size() || !dataset.second[0].size()) {
+    DEBUG_PRINTLN(n_outputs_);
+    if (!n_inputs_ || !n_outputs_) {
         DEBUG_PRINTLN("Empty dataset dimensions!");
         return false;
     }
 
-    // Training loop
+    // Training loop — new TrainBatch signature: (data, lr, batch_size, max_iters, min_err)
+    // Old was: (pair, lr=0.03f, max_iters=n_iterations_, batch_size=32, min_err=0, log=false)
     DEBUG_PRINT("Training for max ");
     DEBUG_PRINT(n_iterations_);
     DEBUG_PRINTLN(" iterations...");
-    float loss = mlp_->TrainBatch(dataset,
+    float loss = static_cast<float>(mlp_->TrainBatch(pair,
             0.03f,
-            n_iterations_,
             32, // Batch size
-            0,
-            false);
-    disp_->post("Trained, loss = " + String(loss, 5));
+            static_cast<int>(n_iterations_),
+            0.f));
+    if (disp_) disp_->post("Trained, loss = " + String(loss, 5));
 
-    // Save the trained model to SD card
-    if (mlp_->SaveMLPNetwork(kFilename)) {
+    // Save the trained model — deferred to P3 (NISPS_HAS_FILESYSTEM / SD seam)
+    // mlp_->SaveToFile(kFilename) is behind #if NISPS_HAS_FILESYSTEM
+    if (false) {
         DEBUG_PRINTLN("Saved MLP weights to file.");
         if (disp_) {
             disp_->post("Weights saved to SD");
         }
     } else {
-        DEBUG_PRINTLN("Failed to save MLP weights to file.");
+        DEBUG_PRINTLN("SD weight save not available in P2 - weights not persisted.");
         if (disp_) {
             disp_->post("Store weights to SD failed");
         }

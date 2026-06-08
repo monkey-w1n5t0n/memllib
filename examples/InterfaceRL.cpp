@@ -90,6 +90,125 @@ void InterfaceRL::trigger_dislike() {
     pendingDislike_ = true;
 }
 
+// ---------------------------------------------------------------------------
+// Feedback-mode dispatch. These run from loopCallback (thread context), so they
+// may touch replayMem and the MLP directly. AVOID reproduces the historical
+// behaviour exactly; the RANDOMISE modes implement the explore-then-keep workflow.
+// ---------------------------------------------------------------------------
+
+void InterfaceRL::_refresh_mem_counts() {
+    if (!nnOutputsGraphView) return;
+    size_t pos = 0;
+    for (size_t i = 0; i < replayMem.size(); i++)
+        if (replayMem.getItem(i).reward > 0.f) pos++;
+    nnOutputsGraphView->setMemoryCounts(pos, replayMem.size() - pos);
+}
+
+void InterfaceRL::_feedback_up() {
+    switch (feedbackMode_) {
+        case FEEDBACK_MODE::AVOID:
+            _perform_like_action();
+            break;
+        case FEEDBACK_MODE::RANDOMISE_OUTPUTS:
+            if (explore_active_) _commit_explore(controlInput, action);  // keep the static sound (as heard, post-focus) here
+            else _perform_like_action();
+            break;
+        case FEEDBACK_MODE::RANDOMISE_MLP:
+            if (explore_active_) _commit_explore(controlInput, action);  // keep current temp-net output, commit in place
+            else _perform_like_action();
+            break;
+    }
+}
+
+void InterfaceRL::_feedback_down() {
+    switch (feedbackMode_) {
+        case FEEDBACK_MODE::AVOID:
+            _perform_dislike_action();
+            break;
+        case FEEDBACK_MODE::RANDOMISE_OUTPUTS:
+            if (!explore_active_) _enter_randomise_outputs();
+            else _roll_static_outputs();          // each further down re-rolls
+            break;
+        case FEEDBACK_MODE::RANDOMISE_MLP:
+            if (!explore_active_) _enter_randomise_mlp();
+            else _cancel_explore();               // down-while-in == cancel (restore original net)
+            break;
+    }
+}
+
+void InterfaceRL::_feedback_drag_store() {
+    // Default drag-store: place the frozen output as a +1 example at the current input.
+    storeExperience(1.f, controlInput, savedAction);
+    _refresh_mem_counts();
+    // In RANDOMISE_MLP the drag IS the reposition-commit: also restore the original net and exit temp mode.
+    // (In RANDOMISE_OUTPUTS the drag just places the static sound; stay in explore so the user can keep re-rolling.)
+    if (feedbackMode_ == FEEDBACK_MODE::RANDOMISE_MLP && explore_active_) {
+        _restore_after_explore();
+    }
+}
+
+void InterfaceRL::_enter_randomise_outputs() {
+    explore_active_ = true;
+    learningPaused_ = true;
+    staticRandomOut_ = action;          // base; inactive (unfocused) dims hold this value
+    _roll_static_outputs();
+    if (nnOutputsGraphView) nnOutputsGraphView->setLastAction("rand");
+    if (msgView) msgView->post("Random outputs: up=keep");
+}
+
+void InterfaceRL::_roll_static_outputs() {
+    if (staticRandomOut_.size() != action.size()) staticRandomOut_ = action;
+    for (size_t i = 0; i < staticRandomOut_.size(); i++) {
+        const bool active = activeDims_.empty() || (i < activeDims_.size() && activeDims_[i]);
+        if (active) staticRandomOut_[i] = static_cast<float>(rand() & 0xFFFF) / 65535.f;  // focused dims re-roll
+        // inactive dims keep their entry value (already in staticRandomOut_)
+    }
+    newInput = true;                    // force generateAction to push the new static vector
+    if (nnOutputsGraphView) nnOutputsGraphView->setLastAction("rand");
+}
+
+void InterfaceRL::_enter_randomise_mlp() {
+    explore_active_ = true;
+    weightSnapshot_ = synthMapping->GetWeights();   // stash the real net
+    learningPaused_ = true;
+    randomiseTheNetwork();              // randomise the live (now temporary) net; sets newInput
+    if (nnOutputsGraphView) nnOutputsGraphView->setLastAction("temp");
+    if (msgView) msgView->post("Temp MLP: L-tog rolls, up=keep");
+}
+
+void InterfaceRL::_cancel_explore() {
+    synthMapping->SetWeights(weightSnapshot_);      // discard temp net, restore original
+    learningPaused_ = false;
+    explore_active_ = false;
+    newInput = true;
+    if (nnOutputsGraphView) nnOutputsGraphView->setLastAction("cancel");
+    if (msgView) msgView->post("Cancelled");
+}
+
+void InterfaceRL::_commit_explore(std::vector<float>& inputPos, std::vector<float>& outputVal) {
+    storeExperience(1.f, inputPos, outputVal);
+    _refresh_mem_counts();
+    _restore_after_explore();
+}
+
+void InterfaceRL::_restore_after_explore() {
+    if (feedbackMode_ == FEEDBACK_MODE::RANDOMISE_MLP) {
+        synthMapping->SetWeights(weightSnapshot_);  // restore original net; the kept example trains into it
+    }
+    learningPaused_ = false;
+    explore_active_ = false;
+    newInput = true;
+    if (nnOutputsGraphView) nnOutputsGraphView->setLastAction("kept");
+    if (msgView) msgView->post("Kept!");
+}
+
+void InterfaceRL::_abort_explore() {
+    if (feedbackMode_ == FEEDBACK_MODE::RANDOMISE_MLP) synthMapping->SetWeights(weightSnapshot_);
+    learningPaused_ = false;
+    explore_active_ = false;
+    newInput = true;
+}
+
 // void InterfaceRL::trigger_randomiseRL() {
 //     _perform_randomiseRL_action();
 // }
@@ -197,21 +316,15 @@ void InterfaceRL::bind_RL_interface(INPUT_MODES input_mode, bool joystick4D) {
         // Process deferred actions from ISR before touching replayMem in optimise
         if (pendingLike_) {
             pendingLike_ = false;
-            _perform_like_action();
+            _feedback_up();
         }
         if (pendingDislike_) {
             pendingDislike_ = false;
-            _perform_dislike_action();
+            _feedback_down();
         }
         if (pendingDragStore_) {
             pendingDragStore_ = false;
-            this->storeExperience(1.f, controlInput, savedAction);
-            if (nnOutputsGraphView) {
-                size_t pos = 0;
-                for (size_t i = 0; i < replayMem.size(); i++)
-                    if (replayMem.getItem(i).reward > 0.f) pos++;
-                nnOutputsGraphView->setMemoryCounts(pos, replayMem.size() - pos);
-            }
+            _feedback_drag_store();
         }
         uint32_t save = spin_lock_blocking(mlpActive);
         this->optimiseSometimes();
@@ -862,6 +975,18 @@ void InterfaceRL::addInputSourceView(bool includeCCSelect) {
     }
 }
 
+void InterfaceRL::addFeedbackModeView() {
+    static std::vector<String> fbOpts = {"Avoid", "Rand Out", "Rand MLP"};
+    auto view = std::make_shared<RotarySelectView>("Down Action");
+    view->setOptions(std::span<String>(fbOpts.data(), fbOpts.size()));
+    view->setSelection(static_cast<size_t>(feedbackMode_));
+    view->setNewSelectionCallback([this](size_t idx) {
+        if (idx < 3) setFeedbackMode(static_cast<FEEDBACK_MODE>(idx));
+    });
+    MEMLNaut::Instance()->disp->AddView(view);
+    feedbackModeView = view;
+}
+
 void InterfaceRL::generateAction(bool donthesitate) {
     if (newInput || donthesitate) {
         newInput = false;
@@ -870,14 +995,19 @@ void InterfaceRL::generateAction(bool donthesitate) {
         if (inputInjectionHook) inputInjectionHook(controlInput);
 
         if (!actionBeingDragged) {
-            synthMapping->GetOutput(controlInput, &mappingOutput);
-            for(size_t i=0; i < mappingOutput.size(); i++) {
-                const float noise = ou_noises[i]->sample();
-                mappingOutput[i] += noise;
-                if (mappingOutput[i] < 0.f) {
-                    mappingOutput[i] = fmod(-mappingOutput[i],1.f); // reflect
-                } else if (mappingOutput[i] > 1.f) {
-                    mappingOutput[i] = 1.f - fmod(mappingOutput[i], 1.f); // reflect at 1.0
+            if (feedbackMode_ == FEEDBACK_MODE::RANDOMISE_OUTPUTS && explore_active_) {
+                // MLP bypassed: emit the held static random vector, no inference, no OU noise.
+                mappingOutput = staticRandomOut_;
+            } else {
+                synthMapping->GetOutput(controlInput, &mappingOutput);
+                for(size_t i=0; i < mappingOutput.size(); i++) {
+                    const float noise = ou_noises[i]->sample();
+                    mappingOutput[i] += noise;
+                    if (mappingOutput[i] < 0.f) {
+                        mappingOutput[i] = fmod(-mappingOutput[i],1.f); // reflect
+                    } else if (mappingOutput[i] > 1.f) {
+                        mappingOutput[i] = 1.f - fmod(mappingOutput[i], 1.f); // reflect at 1.0
+                    }
                 }
             }
         }

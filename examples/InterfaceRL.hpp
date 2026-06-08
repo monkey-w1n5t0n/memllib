@@ -69,6 +69,16 @@ public:
         REWARD_DECAY_20_PERCENT
     };
 
+    // What the "thumbs down" (MomA2) toggle does. AVOID is the historical default.
+    // The two RANDOMISE modes drop the avoidance signal entirely in favour of a
+    // "positive feedback + randomisation" exploration workflow (see
+    // docs/dislike_system_design_space.md).
+    enum class FEEDBACK_MODE : uint8_t {
+        AVOID = 0,          // down = negative reward / geometric push away (current behaviour)
+        RANDOMISE_OUTPUTS,  // down = bypass MLP, hold static random outputs (re-roll on each down); up = keep at current input
+        RANDOMISE_MLP       // down = snapshot+randomise the live net (re-roll via left toggle); up/drag = keep & restore; down again = cancel
+    };
+
    InterfaceRL() : InterfaceBase()
 //    , ou_noise(0.02f, 0.0f, 0.2f, 0.001f, 0.0f)
 {
@@ -92,6 +102,7 @@ public:
     void generateAction(bool donthesitate=false);
 
     inline void optimiseSometimes() {
+        if (learningPaused_) return;   // paused while exploring (RANDOMISE_OUTPUTS / RANDOMISE_MLP)
         if (optimiseCounter>=optimiseDivisor) {
             optimise();
             optimiseCounter=0;
@@ -194,6 +205,16 @@ public:
 
     void setActiveDims(std::vector<bool> dims) { activeDims_ = std::move(dims); }
 
+    // Selects what the thumbs-down toggle does (see FEEDBACK_MODE). Switching while
+    // an exploration is in flight aborts it cleanly (restores the net, resumes learning).
+    void setFeedbackMode(FEEDBACK_MODE m) {
+        if (explore_active_) _abort_explore();
+        feedbackMode_ = m;
+    }
+    FEEDBACK_MODE getFeedbackMode() const { return feedbackMode_; }
+    // Adds a rotary-select settings page ("Down Action": Avoid / Rand Out / Rand MLP).
+    void addFeedbackModeView();
+
     std::function<void(std::vector<float>&)> inputInjectionHook;
 
     void trigger_like();
@@ -252,6 +273,7 @@ public:
     std::shared_ptr<RLView> nnOutputsGraphView;
     std::shared_ptr<SingleSelectView> memoryStoreModeView;
     std::shared_ptr<CCSelectView> ccSelectView;
+    std::shared_ptr<RotarySelectView> feedbackModeView;
 
     const std::vector<float>& getLastAction() const { return action; }
 
@@ -260,6 +282,22 @@ protected:
     void _perform_like_action();
     void _perform_dislike_action();
     void _perform_randomiseRL_action();
+
+    // Feedback-mode dispatch (runs in loopCallback, thread context — safe to touch replayMem/MLP).
+    void _feedback_up();          // thumbs up   (MomA1)
+    void _feedback_down();        // thumbs down (MomA2)
+    void _feedback_drag_store();  // joystick-click / Tog-A1 drag release
+    void _refresh_mem_counts();
+    // RANDOMISE_OUTPUTS helpers
+    void _enter_randomise_outputs();
+    void _roll_static_outputs();
+    // RANDOMISE_MLP helpers
+    void _enter_randomise_mlp();
+    void _cancel_explore();       // down-while-in-temp: discard, restore original net
+    // shared commit/teardown
+    void _commit_explore(std::vector<float>& inputPos, std::vector<float>& outputVal);
+    void _restore_after_explore();
+    void _abort_explore();        // forced teardown (e.g. mode switched mid-explore)
     bool _save_RL_to_SD(String id);
     bool _load_RL_from_SD(String id);
     void _forget_replay_mem_interf();
@@ -287,6 +325,13 @@ private:
     bool newInput=false;
 
     bool actionBeingDragged=false;
+
+    // Feedback-mode / exploration state
+    FEEDBACK_MODE feedbackMode_ = FEEDBACK_MODE::AVOID;
+    bool explore_active_ = false;   // inside a RANDOMISE_OUTPUTS static hold or RANDOMISE_MLP temp net
+    bool learningPaused_ = false;   // optimise() suspended while exploring
+    std::vector<float> staticRandomOut_;              // held output in RANDOMISE_OUTPUTS
+    MLP<float>::mlp_weights weightSnapshot_;          // original net, saved in RANDOMISE_MLP
 
     std::vector<size_t> itemsToRemove;
 
